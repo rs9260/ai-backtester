@@ -25,3 +25,39 @@ Evidence of how generative AI (Claude Code) was used to build this project, for 
 - **"Running scripts is disabled":** Windows blocked the virtual environment's `Activate.ps1` script. Instead of changing a Windows security setting, we run the project's own Python directly: `.\.venv\Scripts\python.exe -m streamlit run app.py`.
 - **Testing:** I asked the AI to test the app for me. It started the app and checked the page in a built-in browser.
 - **Verifying the API key:** my key didn't start with the usual `AIza` prefix, so the AI made one free "list models" call to Gemini to prove it worked (12 Flash models available, including `gemini-3.5-flash`). The key was never printed. The page then showed the green "key found" check.
+
+---
+
+## Phase 1: Engine + core screen (no AI yet)
+
+### Key prompts I gave the AI (summarized)
+- "Start Phase 1": build the backtest engine and results screen from the brief. That covers the sidebar (ticker, dates, commission, slippage), a hard-coded SMA crossover, metric cards, an equity curve against buy-and-hold and SPY, a price chart with buy/sell markers, a trades table, cached downloads, and friendly errors for bad tickers.
+
+### What the AI built
+- **`schema.py`**: the strategy "contract" as pydantic models. This is the only data shape the AI will be allowed to produce from Phase 2 on. It checks things like "every rule refers to an indicator that exists" and "start date is before end date". It also includes a plain-English describer that writes the summary straight from the JSON with no AI involved, so what the user reads is exactly what runs.
+- **`engine.py`**: the indicators (SMA, EMA, Wilder RSI, MACD, Bollinger, price, volume, N-day highest/lowest), the rule evaluator (`>`, `<`, `>=`, `<=`, `crosses_above`, `crosses_below`, AND/OR), a day-by-day trade simulator, the buy-and-hold benchmark, and the metrics.
+- **`data.py`**: Yahoo Finance download, adjusted for splits and dividends, cached for 6 hours, with friendly `DataError` messages.
+- **`examples.py`**: the SMA 50/200 crossover written as JSON, the same format Gemini will produce later.
+- **`app.py`**: sidebar, strategy summary with a raw-JSON view, 8 metric cards, a benchmark comparison table, an equity chart, a price chart with markers, and a trades table.
+- **`tests/test_engine.py`**: 17 tests on tiny hand-made price series where the right answer can be worked out by hand.
+
+### Design decisions (refining the starting schema)
+- **Flat indicator fields instead of a free-form `params` dict:** `period`, `fast`, `slow`, `signal`, `std_dev`, `source`, `output`. Each field has a type and limits, so pydantic (and, later, Gemini's structured-output mode) can reject nonsense like a negative period.
+- **MACD and Bollinger produce one line each, chosen with `output`** (e.g. MACD `signal` line, Bollinger `lower` band). Every indicator id then means exactly one series, which keeps rules simple.
+- **Added `HIGHEST` / `LOWEST`** for the "breakout to 52-week high" preset in Phase 5. They look at the *previous* N days, excluding today. Otherwise "close > highest close" could never be true, because today's close is part of today's high.
+
+### Correctness rules built into the engine
+- **No look-ahead bias:** signals use the day's close, and orders fill at the next day's open. A test checks this: the signal fires when the close is 12, and the test makes sure the buy happens at the next open of 13, not at 12.
+- **A signal on the last day is ignored**, because there's no next open to trade at.
+- **Stop-loss is checked against the day's low.** If the price gaps below the stop overnight, the sale happens at the (worse) open, not the stop price. Both cases are tested.
+- **If a stop-loss and a take-profit could both trigger on the same day**, the engine assumes the stop came first. Daily data can't show the order, so it takes the conservative choice.
+- **Indicator warm-up:** extra history is downloaded before the start date, so a 200-day average is ready on day one instead of wasting the first ~10 months.
+- **Slippage is applied to every fill**, and to the buy-and-hold benchmarks too, so the comparison is fair.
+
+### System prompts in `ai.py`
+- None yet (AI calls start in Phase 2).
+
+### Problems and fixes
+- **Garbled emoji:** a quick text replacement run through Windows PowerShell 5.1 read `app.py` with the wrong encoding, and the emoji turned into "ðŸ“ˆ". The AI spotted it while testing in the browser, reversed the double-encoding, and switched to safer editing tools.
+- **Cut-off metric cards:** in a narrow window the long labels ("-798.5 pp vs buy & hold") were cut off. The AI shortened them and added a one-line legend above the cards.
+- **Testing done by the AI in the browser:** QQQ 2010–today (9 trades), a fake ticker `ZZZZQX` (friendly "no price data found" message), and SNOW, which only started trading in 2020 (the app explains that the test starts at the first available date, and the SPY benchmark lines up with it).
