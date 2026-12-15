@@ -274,3 +274,10 @@ You never write code. You only return JSON matching the schema.
 - **The free tier allows only 20 requests per day for this model.** We discovered this from the error details while testing. The old message ("try again in a minute") was wrong for a daily limit, so the app now reads the error and says *"You've used today's free Gemini quota for this model. It resets in about 3h 46m."*
 - **Old results were shown while the critic was thinking:** the new numbers and charts now appear immediately, and the AI review fills in its own section afterwards.
 - **Testing without burning quota:** after the daily quota ran out, the AI wrote `tests/test_app.py` to verify the Apply and chat flows with fake AI replies instead of real calls.
+
+### Model switch (between Phase 3 and Phase 4)
+- **Prompt (summary):** "Check limits, then decide." The AI read the AI Studio rate-limit page: Gemini 3.6 Flash (alias `gemini-3.5-flash`) allows only **20 requests/day** on the free tier; **Gemini 3.5 Flash Lite allows 500/day and 15/minute**. "Yes, switch."
+- **Change:** `MODEL = "gemini-3.5-flash-lite"` in ai.py.
+- **Problem:** every request failed with error 400. A small probe showed Flash Lite rejects `thinking_budget=0`; it accepts thinking *levels*. **Fix:** use `thinking_level="MINIMAL"` for translating/chat and `"LOW"` for the critic.
+- **Quality re-check (live):** golden cross, Apple RSI "last 10 years", MACD + 200-EMA, Bollinger, and "short TSLA" (politely declined) all came back right on the first try in 1–5 s. The critic gave an honest "mixed" verdict with rounded numbers in ~11 s; its suggestions backtested fine. Chat: "change the stop-loss to 5%" worked; "why did it underperform?" got a sensible answer.
+- **Note:** firing ~11 calls inside one minute hit the 15-per-minute limit; the app showed the "busy, try again in a minute" message as designed.

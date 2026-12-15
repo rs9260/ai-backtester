@@ -30,7 +30,8 @@ from pydantic import BaseModel, ValidationError
 
 from schema import Critique, InterpretResult, Strategy, TweakResult
 
-MODEL = "gemini-3.5-flash"  # change the model here
+# Change the model here. Flash Lite: free tier allows 500 requests/day (Flash only 20).
+MODEL = "gemini-3.5-flash-lite"
 MAX_STRATEGY_TEXT = 1500     # characters
 MAX_CHAT_TEXT = 500
 REQUEST_TIMEOUT_SECONDS = 60  # give up on a single Gemini call after this long
@@ -192,16 +193,16 @@ def _generate(contents: list, system_prompt: str, schema: dict, temperature: flo
               think: bool = False) -> str:
     """One Gemini call in JSON mode. Returns the raw JSON text.
 
-    think=False turns off Gemini's "thinking" step: translating a strategy doesn't need it,
-    and it answers ~10x faster. The critic uses a little thinking (think=True).
+    think=False keeps Gemini's "thinking" step to a minimum: translating a strategy doesn't
+    need it, and it answers much faster. The critic uses a little thinking (think=True).
+    (Flash Lite rejects thinking_budget=0, so we use thinking levels instead.)
     """
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         response_mime_type="application/json",
         response_json_schema=schema,
         temperature=temperature,
-        thinking_config=types.ThinkingConfig(thinking_level="LOW") if think
-        else types.ThinkingConfig(thinking_budget=0),
+        thinking_config=types.ThinkingConfig(thinking_level="LOW" if think else "MINIMAL"),
     )
     try:
         response = _get_client().models.generate_content(model=MODEL, contents=contents, config=config)
