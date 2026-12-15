@@ -36,6 +36,12 @@ MAX_STRATEGY_TEXT = 1500     # characters
 MAX_CHAT_TEXT = 500
 REQUEST_TIMEOUT_SECONDS = 60  # give up on a single Gemini call after this long
 EARLIEST_DATE = dt.date(1990, 1, 1)
+MAX_AI_CALLS_PER_SESSION = 30  # usage guard: protects the shared free quota on the public app
+USAGE_LIMIT_MESSAGE = (
+    f"You've reached this session's limit of {MAX_AI_CALLS_PER_SESSION} AI requests. This keeps the free "
+    "AI quota available for everyone. Everything else still works: presets, backtests, the Multi-ticker "
+    "and Compare tabs. Reload the page later to start a new session."
+)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -189,6 +195,31 @@ def _get_client() -> genai.Client:
     return _client(key)
 
 
+_fallback_usage: dict = {}  # used when there is no Streamlit session (plain scripts)
+
+
+def _usage_store():
+    try:
+        st.session_state.get("ai_calls")  # raises outside a running Streamlit app in some versions
+        return st.session_state
+    except Exception:
+        return _fallback_usage
+
+
+def ai_calls_used() -> int:
+    """How many Gemini requests this browser session has made (retries count too)."""
+    return int(_usage_store().get("ai_calls", 0))
+
+
+def _spend_ai_call() -> None:
+    """Usage guard: count one request, or refuse once the session limit is reached."""
+    store = _usage_store()
+    used = int(store.get("ai_calls", 0))
+    if used >= MAX_AI_CALLS_PER_SESSION:
+        raise AIError(USAGE_LIMIT_MESSAGE)
+    store["ai_calls"] = used + 1
+
+
 def _generate(contents: list, system_prompt: str, schema: dict, temperature: float = 0.1,
               think: bool = False) -> str:
     """One Gemini call in JSON mode. Returns the raw JSON text.
@@ -197,6 +228,7 @@ def _generate(contents: list, system_prompt: str, schema: dict, temperature: flo
     need it, and it answers much faster. The critic uses a little thinking (think=True).
     (Flash Lite rejects thinking_budget=0, so we use thinking levels instead.)
     """
+    _spend_ai_call()
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         response_mime_type="application/json",
@@ -235,8 +267,9 @@ def _rate_limit_message(error_text: str) -> str:
         if wait and (wait.group(1) or wait.group(2)):
             hours, minutes = int(wait.group(1) or 0), int(wait.group(2) or 0)
             when = f" It resets in about {hours}h {minutes}m." if hours else f" It resets in about {minutes} minutes."
-        return ("You've used today's free Gemini quota for this model." + when +
-                " (You can switch to another model in ai.py, or enable billing in Google AI Studio.)")
+        return ("The app has used up today's free Gemini quota for this model." + when +
+                " Presets, backtests and the Multi-ticker and Compare tabs still work without the AI. "
+                "(Developer: switch MODEL in ai.py or enable billing in Google AI Studio for more.)")
     return "The AI is busy right now (rate limit reached). Please try again in a minute."
 
 

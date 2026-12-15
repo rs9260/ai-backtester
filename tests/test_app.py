@@ -135,3 +135,17 @@ def test_compare_tab(app):
     cmp = at.session_state["cmp_run"]["cmp"]
     assert cmp.ok and cmp.ticker == "TEST"
     assert "earned more" in " ".join(i.value for i in at.info)
+
+
+def test_preset_loads_without_ai_and_offers_downloads(app):
+    at, calls = app
+    at.button(key="preset_1").click().run()  # RSI mean reversion
+    assert not at.exception
+    assert calls["interpret"] == 0  # presets never call the AI
+    assert at.session_state["strategy"].name == "RSI 30/70 mean reversion"
+    assert at.text_input(key="ticker").value == "AAPL"
+    assert "Preset" in all_text(at)
+    button(at, "▶ Run backtest").click().run()
+    assert not at.exception
+    labels = [d.proto.label for d in at.get("download_button")]
+    assert "📄 One-page summary (HTML)" in labels and "📊 Trades (CSV)" in labels

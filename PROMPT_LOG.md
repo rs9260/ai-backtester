@@ -310,3 +310,51 @@ The Compare tab reuses `INTERPRET_SYSTEM_PROMPT` from Phase 2 unchanged.
 
 ### Tests
 38 tests pass. The new ones are `tests/test_comparison.py` (6 tests on tiny hand-made series: rising, falling and flat prices, plus a fake bad ticker) and two click-through tests in `tests/test_app.py` for the new tabs, using fake data and fake AI.
+
+
+## Phase 5: Polish and launch
+
+### Key prompts (summarized)
+- "Start Phase 5." The AI worked through the brief's list: 6 presets, exports, a usage guard of about 30 AI calls,
+  catching rate limits, instructions and empty states, a README with screenshots and an architecture diagram,
+  and deployment to Streamlit Community Cloud.
+
+### What was built
+- **Six presets** (`examples.py`): SMA crossover, RSI mean reversion, MACD momentum (with a 200-day EMA filter),
+  Bollinger bounce, 52-week-high breakout, and a **deliberately bad** strategy that chases every wiggle of a 3-day
+  SMA. Presets are stored as validated JSON, so they load **instantly with no AI call**. The Compare tab has a
+  preset picker in each slot too.
+- **Exports** (`report.py`): a one-page HTML summary (rules, settings, metrics vs benchmarks, chart, automatic
+  checks, AI verdict, disclaimer) that prints to PDF, and the trades as CSV. The Multi-ticker table can be
+  downloaded as CSV too.
+- **Usage guard** (`ai.py`): a maximum of 30 Gemini requests per browser session, counted at the single place every
+  request goes through, including retries. The 31st is refused before it reaches Google, with a friendly message.
+  The sidebar shows "AI requests this session: n / 30".
+- **Public-facing quota message:** the daily-quota error now speaks to visitors ("the app has used up today's free
+  Gemini quota… presets, backtests and the other tabs still work").
+- **Polish:** a "How it works & what the numbers mean" guide, clearer empty states, and preset notes labelled
+  "Notes" (not "Assumptions the AI made", because presets involve no AI).
+- **README** with screenshots, a Mermaid architecture diagram, setup steps for Windows and Mac, and deployment steps.
+
+### No new system prompts
+The Phase 2 and 3 prompts are unchanged.
+
+### Problems and fixes
+- **SPY showed up twice:** when the ticker itself is SPY, the "Buy & hold SPY" benchmark repeated buy-and-hold (two
+  identical lines in the chart and a duplicate column). It's now hidden in that case.
+- **Wrong label on presets:** "Assumptions the AI made" appeared for presets, which never touch the AI. It now
+  reads "Notes" for presets.
+- **The usage counter lagged one step behind,** because the sidebar is drawn before the AI critic runs. Fix: the
+  sidebar keeps an empty slot that is filled at the very end of each run.
+- **Report costs:** the summary now shows the commission and slippage the run actually used, not the current
+  sidebar values (they can differ if you change a setting after running).
+- Two of the AI's own test mistakes (one test pasted into the middle of another, and a "10× more trades" threshold
+  that was too strict for synthetic data) were caught by running the tests and then fixed.
+
+### Real results (presets, 2010–2024)
+All six presets **lost to buy-and-hold** in this strong bull market, which is an honest and useful lesson. The
+deliberately bad one made **673 trades** and returned +30% vs +587% for holding SPY. The AI critic rated it 🔴 Weak
+and named the overtrading and the cost sensitivity.
+
+### Tests
+49 tests pass (new: presets, exports, the usage guard, and preset and download click-throughs).

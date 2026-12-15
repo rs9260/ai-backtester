@@ -8,18 +8,19 @@ AI critic + suggested improvements -> chat tweaks.
 from __future__ import annotations
 
 import datetime as dt
-import math
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from ai import AIError, critique_backtest, interpret_strategy, tweak_strategy
+from ai import (MAX_AI_CALLS_PER_SESSION, AIError, ai_calls_used, critique_backtest, interpret_strategy,
+                tweak_strategy)
 from comparison import (DEFAULT_TICKERS, MAX_TICKERS, Comparison, compare_verdict, multi_summary, multi_table,
                         multi_verdict, parse_tickers, run_compare, run_multi)
 from data import DataError, load_prices
 from engine import PRICE_SCALE_TYPES, buy_and_hold, compute_metrics, run_backtest, warmup_calendar_days
-from examples import EXAMPLE_PROMPTS
+from examples import PRESETS, preset_strategy
+from report import METRIC_ROWS, is_missing, metrics_table, money, num, pct, summary_html, trades_csv
 from review import build_summary, compute_flags
 from schema import Strategy, describe_indicator, describe_strategy
 
@@ -34,48 +35,9 @@ today = dt.date.today()
 # Formatting helpers
 # ---------------------------------------------------------------------------
 
-def is_missing(x) -> bool:
-    return x is None or (isinstance(x, float) and math.isnan(x))
-
-
-def pct(x, digits: int = 1) -> str:
-    return "—" if is_missing(x) else f"{x * 100:.{digits}f}%"
-
-
-def num(x, digits: int = 2) -> str:
-    return "—" if is_missing(x) else f"{x:.{digits}f}"
-
-
-def money(x) -> str:
-    return "—" if is_missing(x) else f"${x:,.0f}"
-
-
 def pp_delta(a, b) -> str | None:
     """Difference in percentage points, for st.metric deltas."""
     return None if is_missing(a) or is_missing(b) else f"{(a - b) * 100:+.1f} pp"
-
-
-METRIC_ROWS = [  # (label, metrics key, formatter)
-    ("Final value", "final_equity", money),
-    ("Total return", "total_return", pct),
-    ("CAGR", "cagr", pct),
-    ("Annualized volatility", "volatility", pct),
-    ("Sharpe ratio (risk-free = 0%)", "sharpe", num),
-    ("Max drawdown", "max_drawdown", pct),
-    ("Number of trades", "num_trades", lambda x: f"{x}"),
-    ("Win rate", "win_rate", pct),
-    ("Average winning trade", "avg_win", pct),
-    ("Average losing trade", "avg_loss", pct),
-    ("Time invested", "exposure", lambda x: pct(x, 0)),
-]
-
-
-def metrics_table(columns: dict[str, dict]) -> pd.DataFrame:
-    """Side-by-side formatted metrics: {column name: metrics dict}."""
-    return pd.DataFrame(
-        {name: [fmt(metrics[key]) for _, key, fmt in METRIC_ROWS] for name, metrics in columns.items()},
-        index=[label for label, _, _ in METRIC_ROWS],
-    )
 
 
 def rule_lines(s: Strategy) -> list[str]:
@@ -108,8 +70,14 @@ if "pending_sidebar" in ss:
     ss["ticker"], ss["start"], ss["end"] = ss.pop("pending_sidebar")
 
 
-def use_example(text: str) -> None:
-    ss["strategy_text"] = text
+def load_preset(label: str) -> None:
+    """Load a ready-made strategy instantly: no AI call needed."""
+    ss["strategy_text"] = PRESETS[label]["text"]
+    ss["interpreted_text"] = PRESETS[label]["text"]
+    set_strategy(preset_strategy(label), f"📚 Preset: {label} (loaded instantly, no AI needed)", auto_run=False)
+    ss.pop("run", None)
+    ss.pop("ai_message", None)
+    ss["chat"] = []
 
 
 def set_strategy(s: Strategy, origin: str, auto_run: bool) -> None:
@@ -144,6 +112,10 @@ with st.sidebar:
         help="How much worse than the quoted price each buy/sell fills. 0.05% is typical for liquid ETFs.",
     )
     st.divider()
+    usage_slot = st.empty()  # filled at the end of the script (after this run's AI calls)
+    st.caption("Interpreting, reviewing and chat tweaks use the AI. Presets, backtests and the Multi-ticker "
+               "and Compare tabs don't.")
+    st.divider()
     st.caption("Educational only, not investment advice.")
 
 
@@ -158,6 +130,25 @@ st.markdown(
     "Then check whether it holds up on other stocks (**Multi-ticker** tab) or pit two ideas against each other "
     "(**Compare** tab)."
 )
+with st.expander("ℹ️ How it works & what the numbers mean"):
+    st.markdown("""
+**How it works.** The AI (Google Gemini) **only translates**: your words become a strict, validated rule set
+(JSON) that you check before anything runs. It never writes or runs code. A plain Python engine then replays the
+rules day by day: signals use each day's **close**, trades happen at the **next day's open** (no peeking ahead),
+and every trade pays the commission and slippage from the sidebar. After the backtest the AI reviews the numbers,
+which come from the engine and not from the AI.
+
+**What the numbers mean**
+- **Total return / CAGR**: overall gain, and the same gain as an average yearly growth rate.
+- **Sharpe ratio**: return per unit of risk (risk-free rate assumed 0%). Around 1 is good for a single stock or ETF.
+- **Max drawdown**: the worst peak-to-trough fall. This is the pain you'd have had to sit through.
+- **Win rate / average win & loss**: how often trades made money, and how much on average.
+- **Time invested**: share of days with money in the market (idle cash earns 0%).
+- **Buy & hold**: just buying on day one and never selling. The bar any strategy must beat.
+
+**Limits.** Long only, one ticker at a time, daily data from Yahoo Finance. Backtests look backward: a strategy
+that worked in the past can fail in the future, especially if it was tuned to fit the past (*overfitting*).
+""")
 
 st.text_area(
     "Describe your strategy",
@@ -167,15 +158,16 @@ st.text_area(
     placeholder="e.g. Buy QQQ when the 50-day SMA crosses above the 200-day SMA, "
                 "sell when it crosses below, 8% stop-loss",
 )
-cols = st.columns([1.2] + [1] * len(EXAMPLE_PROMPTS) + [2])
-interpret_clicked = cols[0].button("🔍 Interpret", type="primary", width="stretch")
-for col, (label, text) in zip(cols[1:], EXAMPLE_PROMPTS.items()):
-    col.button(f"Try: {label}", on_click=use_example, args=(text,), width="stretch")
+interpret_clicked = st.button("🔍 Interpret", type="primary")
+st.caption("…or load a ready-made strategy (instant, no AI needed):")
+preset_cols = st.columns(3)
+for i, label in enumerate(PRESETS):
+    preset_cols[i % 3].button(label, key=f"preset_{i}", on_click=load_preset, args=(label,), width="stretch")
 
 if interpret_clicked:
     text = ss["strategy_text"].strip()
     if not text:
-        st.warning("Type a strategy first, or click one of the examples.")
+        st.warning("Type a strategy first, or click one of the presets.")
     else:
         with st.spinner("Asking Gemini to translate your strategy into rules..."):
             try:
@@ -215,7 +207,8 @@ def render_preview(strategy: Strategy) -> bool:
             st.caption(origin)
         st.markdown("\n".join(f"- {line}" for line in describe_strategy(strategy)))
         if strategy.assumptions:
-            st.markdown("**Assumptions the AI made** (things you didn't spell out):")
+            st.markdown("**Notes:**" if origin.startswith("📚 Preset") else
+                        "**Assumptions the AI made** (things you didn't spell out):")
             st.markdown("\n".join(f"- {a}" for a in strategy.assumptions))
         if origin == "interpreted" and ss.get("interp_attempts", 1) > 1:
             st.caption("ℹ️ The AI's first answer didn't pass validation, so it was automatically asked to fix it.")
@@ -327,6 +320,8 @@ def render_results(run: dict, params: tuple) -> None:
     strategy_ran: Strategy = run["strategy"]
     bh, spy = run["bh"], run["spy"]
     m, bh_m, spy_m = run["m"], run["bh_m"], run["spy_m"]
+    if strategy_ran.ticker == "SPY":  # the SPY benchmark would just repeat buy & hold
+        spy = spy_m = None
     for note in run["notes"]:
         st.info(note)
 
@@ -361,7 +356,7 @@ def render_results(run: dict, params: tuple) -> None:
     render_review(run)
 
     # Equity curve
-    fig = go.Figure()
+    fig = equity_fig = go.Figure()
     fig.add_trace(go.Scatter(x=result.equity.index, y=result.equity, name="Strategy",
                              line=dict(color=COLORS["strategy"], width=2.5)))
     fig.add_trace(go.Scatter(x=bh.index, y=bh, name=f"Buy & hold {strategy_ran.ticker}",
@@ -421,6 +416,25 @@ def render_results(run: dict, params: tuple) -> None:
                 "exit_reason": st.column_config.TextColumn("Exit reason"),
             },
         )
+
+    # Exports
+    st.subheader("⬇️ Download")
+    stem = f"{strategy_ran.ticker}_{t0:%Y%m%d}-{t1:%Y%m%d}"
+    metrics = {"Strategy": m, f"Buy & hold {strategy_ran.ticker}": bh_m}
+    if spy_m:
+        metrics["Buy & hold SPY"] = spy_m
+    report = summary_html(
+        strategy_ran, metrics, run["flags"], (t0.date(), t1.date()),
+        {"Starting capital": money(result.initial_capital), "Commission per trade": f"${run['params'][2]:,.2f}",
+         "Slippage per trade": f"{run['params'][3]:.2f}%", "Trades executed at": "next day's open"},
+        equity_fig=equity_fig, critique=run.get("critique"), generated=today,
+    )
+    c = st.columns(2)
+    c[0].download_button("📄 One-page summary (HTML)", report, file_name=f"backtest_summary_{stem}.html",
+                         mime="text/html", width="stretch",
+                         help="Opens in any browser. Use your browser's Print → Save as PDF for a PDF.")
+    c[1].download_button("📊 Trades (CSV)", trades_csv(tr), file_name=f"trades_{stem}.csv", mime="text/csv",
+                         width="stretch", disabled=tr.empty, help="Opens in Excel or Google Sheets.")
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +576,8 @@ def render_multi_results(multi: dict, params: tuple) -> None:
             "Test starts": st.column_config.DateColumn("Test starts"),
         },
     )
+    st.download_button("📊 Download this table (CSV)", multi_table(runs).to_csv(index=False).encode("utf-8"),
+                       file_name="multi_ticker_results.csv", mime="text/csv")
     st.caption("Total return can be huge for some stocks (e.g. NVDA), so the chart uses CAGR, the average yearly "
                "growth rate, which is easier to compare. Testing many tickers is a robustness check: a rule that "
                "only works on one of them probably isn't a real edge.")
@@ -580,11 +596,21 @@ def use_current_strategy(slot: str) -> None:
     ss.pop(f"cmp_msg_{slot}", None)
 
 
+def use_preset_in_slot(slot: str) -> None:
+    label = ss.get(f"cmp_preset_{slot}")
+    if label in PRESETS:
+        ss[f"cmp_{slot}"] = preset_strategy(label)
+        ss[f"cmp_text_{slot}"] = PRESETS[label]["text"]
+        ss.pop(f"cmp_msg_{slot}", None)
+
+
 def render_compare_slot(slot: str) -> None:
     label = slot.upper()
     st.subheader(f"Strategy {label}")
     st.text_area(f"Describe strategy {label}", key=f"cmp_text_{slot}", height=90, max_chars=1500,
                  placeholder="e.g. Buy when RSI(14) is below 30, sell when it's above 70")
+    st.selectbox("…or pick a preset (no AI needed)", list(PRESETS), index=None, key=f"cmp_preset_{slot}",
+                 on_change=use_preset_in_slot, args=(slot,), placeholder="Choose a preset")
     c1, c2 = st.columns(2)
     interpret_clicked = c1.button("🔍 Interpret", key=f"cmp_interp_{slot}", width="stretch")
     c2.button("Use Backtest-tab strategy", key=f"cmp_use_{slot}", on_click=use_current_strategy, args=(slot,),
@@ -697,8 +723,8 @@ tab_bt, tab_multi, tab_cmp = st.tabs(["📈 Backtest", "🌍 Multi-ticker", "⚖
 
 with tab_bt:
     if "strategy" not in ss:
-        st.info("👆 Describe a strategy (or click an example), then click **Interpret**. Nothing runs until "
-                "you've checked the AI's interpretation.")
+        st.info("👆 Describe a strategy and click **Interpret**, or load one of the presets. Nothing runs until "
+                "you've checked the rules.")
     else:
         strategy = ss["strategy"].model_copy(update={"ticker": ticker or ss["strategy"].ticker,
                                                      "start_date": start, "end_date": end})
@@ -726,12 +752,17 @@ with tab_bt:
 
 with tab_multi:
     if "strategy" not in ss:
-        st.info("👆 First describe a strategy and click **Interpret**. Then you can test it on many tickers here.")
+        st.info("👆 First describe a strategy and click **Interpret** (or load a preset). Then you can test it on "
+                "many tickers here.")
     else:
         render_multi(ss["strategy"])
 
 with tab_cmp:
     render_compare()
+
+used = ai_calls_used()
+usage_slot.progress(min(used / MAX_AI_CALLS_PER_SESSION, 1.0),
+                    text=f"AI requests this session: {used} / {MAX_AI_CALLS_PER_SESSION}")
 
 st.caption(
     "How it works: signals use each day's closing price, and trades happen at the **next day's open** "

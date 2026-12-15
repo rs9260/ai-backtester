@@ -84,6 +84,26 @@ def test_rate_limit_messages():
     assert "try again in a minute" in ai._rate_limit_message("429 too many requests per minute")
 
 
+def test_usage_guard_stops_after_session_limit(monkeypatch):
+    """The 31st Gemini request in a session is refused before it reaches Google."""
+    sent = []
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            sent.append(kwargs)
+            return type("R", (), {"text": "{}"})()
+
+    store = {}
+    monkeypatch.setattr(ai, "_usage_store", lambda: store)
+    monkeypatch.setattr(ai, "_get_client", lambda: type("C", (), {"models": FakeModels()})())
+    for _ in range(ai.MAX_AI_CALLS_PER_SESSION):
+        ai._generate(["hi"], "system", {})
+    assert ai.ai_calls_used() == ai.MAX_AI_CALLS_PER_SESSION
+    with pytest.raises(ai.AIError, match="limit of 30 AI requests"):
+        ai._generate(["hi"], "system", {})
+    assert len(sent) == ai.MAX_AI_CALLS_PER_SESSION  # the refused call never went out
+
+
 def test_empty_text_is_rejected_without_calling_ai(monkeypatch):
     monkeypatch.setattr(ai, "_generate", lambda *a, **k: pytest.fail("should not call the AI"))
     with pytest.raises(ai.AIError):
