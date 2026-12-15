@@ -358,3 +358,12 @@ and named the overtrading and the cost sensitivity.
 
 ### Tests
 49 tests pass (new: presets, exports, the usage guard, and preset and download click-throughs).
+
+### Deployment
+- The user deployed to Streamlit Community Cloud following the AI's step-by-step guide: sign in with GitHub,
+  Create app for `rs9260/ai-backtester`, branch `main`, file `app.py`, newest Python, and `GEMINI_API_KEY` pasted
+  into the app's Secrets (never into the chat or the repo).
+- **Live URL: https://ai-backtester-rs.streamlit.app**
+- Smoke test on the live site: the SMA crossover preset gave the same numbers as locally (+629.8%), the AI
+  review worked (so the key in Secrets is correct), and the Multi-ticker test downloaded all 8 tickers from the
+  cloud server.

@@ -4,7 +4,7 @@ Describe a trading strategy in plain English. The app turns it into strict, chec
 backtests them on real daily price data, compares the result with simply buying and holding,
 and has an AI give an honest review with ideas to try next.
 
-**Live app:** _link added after deployment_
+**Live app: https://ai-backtester-rs.streamlit.app**
 
 > Built for BYU IS 111 (Generative AI final project). Educational only, not investment advice.
 
