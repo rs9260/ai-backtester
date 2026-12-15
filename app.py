@@ -15,6 +15,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from ai import AIError, critique_backtest, interpret_strategy, tweak_strategy
+from comparison import (DEFAULT_TICKERS, MAX_TICKERS, Comparison, compare_verdict, multi_summary, multi_table,
+                        multi_verdict, parse_tickers, run_compare, run_multi)
 from data import DataError, load_prices
 from engine import PRICE_SCALE_TYPES, buy_and_hold, compute_metrics, run_backtest, warmup_calendar_days
 from examples import EXAMPLE_PROMPTS
@@ -51,6 +53,34 @@ def money(x) -> str:
 def pp_delta(a, b) -> str | None:
     """Difference in percentage points, for st.metric deltas."""
     return None if is_missing(a) or is_missing(b) else f"{(a - b) * 100:+.1f} pp"
+
+
+METRIC_ROWS = [  # (label, metrics key, formatter)
+    ("Final value", "final_equity", money),
+    ("Total return", "total_return", pct),
+    ("CAGR", "cagr", pct),
+    ("Annualized volatility", "volatility", pct),
+    ("Sharpe ratio (risk-free = 0%)", "sharpe", num),
+    ("Max drawdown", "max_drawdown", pct),
+    ("Number of trades", "num_trades", lambda x: f"{x}"),
+    ("Win rate", "win_rate", pct),
+    ("Average winning trade", "avg_win", pct),
+    ("Average losing trade", "avg_loss", pct),
+    ("Time invested", "exposure", lambda x: pct(x, 0)),
+]
+
+
+def metrics_table(columns: dict[str, dict]) -> pd.DataFrame:
+    """Side-by-side formatted metrics: {column name: metrics dict}."""
+    return pd.DataFrame(
+        {name: [fmt(metrics[key]) for _, key, fmt in METRIC_ROWS] for name, metrics in columns.items()},
+        index=[label for label, _, _ in METRIC_ROWS],
+    )
+
+
+def rule_lines(s: Strategy) -> list[str]:
+    """describe_strategy without the ticker/dates line (for tabs that set those themselves)."""
+    return [line for line in describe_strategy(s) if not line.startswith("**Ticker:**")]
 
 
 def strategy_changes(old: Strategy, new: Strategy) -> list[str]:
@@ -124,7 +154,9 @@ with st.sidebar:
 st.title("📈 AI Strategy Backtester")
 st.markdown(
     "**1.** Describe a trading strategy in plain English  →  **2.** check what the AI understood  →  "
-    "**3.** run the backtest  →  **4.** read the AI's honest review and try its ideas or your own tweaks."
+    "**3.** run the backtest  →  **4.** read the AI's honest review and try its ideas or your own tweaks.  \n"
+    "Then check whether it holds up on other stocks (**Multi-ticker** tab) or pit two ideas against each other "
+    "(**Compare** tab)."
 )
 
 st.text_area(
@@ -320,28 +352,11 @@ def render_results(run: dict, params: tuple) -> None:
                 pp_delta(m["volatility"], bh_m["volatility"]), delta_color="inverse", border=True)
 
     # Comparison table
-    rows = [
-        ("Final value", "final_equity", money),
-        ("Total return", "total_return", pct),
-        ("CAGR", "cagr", pct),
-        ("Annualized volatility", "volatility", pct),
-        ("Sharpe ratio (risk-free = 0%)", "sharpe", num),
-        ("Max drawdown", "max_drawdown", pct),
-        ("Number of trades", "num_trades", lambda x: f"{x}"),
-        ("Win rate", "win_rate", pct),
-        ("Average winning trade", "avg_win", pct),
-        ("Average losing trade", "avg_loss", pct),
-        ("Time invested", "exposure", lambda x: pct(x, 0)),
-    ]
     table_cols = {"Strategy": m, f"Buy & hold {strategy_ran.ticker}": bh_m}
     if spy_m:
         table_cols["Buy & hold SPY (S&P 500)"] = spy_m
-    table = pd.DataFrame(
-        {name: [fmt(metrics[key]) for _, key, fmt in rows] for name, metrics in table_cols.items()},
-        index=[label for label, _, _ in rows],
-    )
     with st.expander("📊 Full comparison vs benchmarks"):
-        st.dataframe(table, width="stretch")
+        st.dataframe(metrics_table(table_cols), width="stretch")
 
     render_review(run)
 
@@ -447,36 +462,276 @@ def render_chat(strategy: Strategy) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Page flow
+# Tab 2: Multi-ticker test
 # ---------------------------------------------------------------------------
 
-if "strategy" not in ss:
-    st.info("👆 Describe a strategy (or click an example), then click **Interpret**. Nothing runs until you've "
-            "checked the AI's interpretation.")
-else:
-    strategy = ss["strategy"].model_copy(update={"ticker": ticker or ss["strategy"].ticker,
-                                                 "start_date": start, "end_date": end})
-    run_clicked = render_preview(strategy)
-    params = (strategy.model_dump_json(), float(capital), float(commission), float(slippage))
+ss.setdefault("multi_tickers", ", ".join(DEFAULT_TICKERS))
 
-    if run_clicked or ss.pop("auto_run", False):
+
+def reset_tickers() -> None:
+    ss["multi_tickers"] = ", ".join(DEFAULT_TICKERS)
+
+
+def render_multi(strategy: Strategy) -> None:
+    st.markdown("Does the strategy work **in general**, or only on one lucky chart? This runs the same rules on "
+                "several stocks and ETFs and compares each with simply buying and holding **that same ticker**.")
+    st.caption(f"Testing **{strategy.name}** from {start:%b %d, %Y} to {end:%b %d, %Y} with the sidebar's "
+               "capital and costs. (The sidebar's ticker is not used here.)")
+    with st.expander("Rules being tested"):
+        st.markdown("\n".join(f"- {line}" for line in rule_lines(strategy)))
+
+    c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
+    c1.text_input("Tickers (separate with commas)", key="multi_tickers",
+                  help=f"Up to {MAX_TICKERS} Yahoo Finance symbols.")
+    c2.button("Reset list", on_click=reset_tickers, width="stretch")
+    tickers, problems = parse_tickers(ss["multi_tickers"])
+    params = (strategy.model_dump_json(), tuple(tickers), float(capital), float(commission), float(slippage))
+
+    if st.button("▶ Run on all tickers", type="primary"):
+        if not tickers:
+            st.error("Enter at least one ticker symbol.")
+        elif start >= end:
+            st.error("The start date must be before the end date.")
+        else:
+            bar = st.progress(0.0, text="Starting...")
+            runs = run_multi(strategy, tickers, start, end, load_prices, capital, commission, slippage,
+                             progress=lambda i, t: bar.progress(i / len(tickers), text=f"Testing {t}..."))
+            bar.empty()
+            ss["multi"] = {"params": params, "runs": runs}
+    for p in problems:
+        st.caption(f"⚠️ {p}")
+
+    if "multi" in ss:
+        render_multi_results(ss["multi"], params)
+
+
+def render_multi_results(multi: dict, params: tuple) -> None:
+    if multi["params"] != params:
+        st.warning("The strategy, tickers or settings changed since this run. Click **Run on all tickers** to update.")
+    runs = multi["runs"]
+    summary = multi_summary(runs)
+    n = summary["tested"]
+    if n == 0:
+        st.error("None of the tickers could be tested: " + " ".join(f"{r.ticker}: {r.error}" for r in runs))
+        return
+
+    st.subheader(f"Beat buy-and-hold on {summary['beat_return']} of {n} tickers")
+    c = st.columns(4)
+    c[0].metric("Higher total return", f"{summary['beat_return']} / {n}", border=True,
+                help="Tickers where the strategy ended with more money than buying and holding that ticker.")
+    c[1].metric("Better Sharpe ratio", f"{summary['beat_sharpe']} / {n}", border=True,
+                help="Better return per unit of risk (risk-free rate = 0%).")
+    c[2].metric("Smaller max drawdown", f"{summary['smaller_drawdown']} / {n}", border=True)
+    c[3].metric("Made money at all", f"{summary['made_money']} / {n}", border=True)
+    gap = summary["median_cagr_gap"] * 100
+    st.info(f"📋 {multi_verdict(summary)}  \nOn a typical ticker the strategy grew **{abs(gap):.1f} percentage "
+            f"points per year {'slower' if gap < 0 else 'faster'}** than buy-and-hold (median CAGR difference).")
+    if summary["late_start"]:
+        st.caption("ℹ️ Data starts later for " + ", ".join(summary["late_start"]) +
+                   ", so those tests are shorter (see the *Test starts* column).")
+    for r in runs:
+        if not r.ok:
+            st.warning(f"Skipped {r.ticker}: {r.error}")
+
+    ok = [r for r in runs if r.ok]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=[r.ticker for r in ok], y=[r.metrics["cagr"] * 100 for r in ok],
+                         name="Strategy", marker_color=COLORS["strategy"]))
+    fig.add_trace(go.Bar(x=[r.ticker for r in ok], y=[r.bh_metrics["cagr"] * 100 for r in ok],
+                         name="Buy & hold (same ticker)", marker_color=COLORS["bh"]))
+    fig.update_layout(barmode="group", title="Yearly growth rate (CAGR): strategy vs buy & hold",
+                      yaxis_title="CAGR (%)", yaxis_ticksuffix="%", legend=dict(orientation="h", y=1.1),
+                      height=400, margin=dict(t=70, b=30))
+    st.plotly_chart(fig)
+
+    pct_col = lambda label: st.column_config.NumberColumn(label, format="%.1f%%")
+    st.dataframe(
+        multi_table(runs),
+        hide_index=True,
+        column_config={
+            "Strategy return": pct_col("Strategy return"),
+            "Buy & hold return": pct_col("Buy & hold return"),
+            "Difference (pp)": st.column_config.NumberColumn("Difference (pp)", format="%+.1f"),
+            "Strategy CAGR": pct_col("Strategy CAGR"),
+            "Buy & hold CAGR": pct_col("Buy & hold CAGR"),
+            "Strategy Sharpe": st.column_config.NumberColumn("Strategy Sharpe", format="%.2f"),
+            "Buy & hold Sharpe": st.column_config.NumberColumn("Buy & hold Sharpe", format="%.2f"),
+            "Strategy max drawdown": pct_col("Strategy max drawdown"),
+            "Buy & hold max drawdown": pct_col("Buy & hold max drawdown"),
+            "Time invested": st.column_config.NumberColumn("Time invested", format="%.0f%%"),
+            "Test starts": st.column_config.DateColumn("Test starts"),
+        },
+    )
+    st.caption("Total return can be huge for some stocks (e.g. NVDA), so the chart uses CAGR, the average yearly "
+               "growth rate, which is easier to compare. Testing many tickers is a robustness check: a rule that "
+               "only works on one of them probably isn't a real edge.")
+
+
+# ---------------------------------------------------------------------------
+# Tab 3: Compare two strategies
+# ---------------------------------------------------------------------------
+
+for _slot in "ab":
+    ss.setdefault(f"cmp_text_{_slot}", "")
+
+
+def use_current_strategy(slot: str) -> None:
+    ss[f"cmp_{slot}"] = ss["strategy"]
+    ss.pop(f"cmp_msg_{slot}", None)
+
+
+def render_compare_slot(slot: str) -> None:
+    label = slot.upper()
+    st.subheader(f"Strategy {label}")
+    st.text_area(f"Describe strategy {label}", key=f"cmp_text_{slot}", height=90, max_chars=1500,
+                 placeholder="e.g. Buy when RSI(14) is below 30, sell when it's above 70")
+    c1, c2 = st.columns(2)
+    interpret_clicked = c1.button("🔍 Interpret", key=f"cmp_interp_{slot}", width="stretch")
+    c2.button("Use Backtest-tab strategy", key=f"cmp_use_{slot}", on_click=use_current_strategy, args=(slot,),
+              disabled="strategy" not in ss, width="stretch")
+    if interpret_clicked:
+        text = ss[f"cmp_text_{slot}"].strip()
+        if not text:
+            st.warning("Type a strategy first.")
+        else:
+            with st.spinner("Asking Gemini to translate it into rules..."):
+                try:
+                    out = interpret_strategy(text, ticker or "QQQ", start, end, today)
+                except AIError as exc:
+                    st.error(f"⚠️ {exc}")
+                else:
+                    if out.result.understood:
+                        ss[f"cmp_{slot}"] = out.result.strategy
+                        ss.pop(f"cmp_msg_{slot}", None)
+                    else:
+                        ss.pop(f"cmp_{slot}", None)
+                        ss[f"cmp_msg_{slot}"] = out.result.message
+    if f"cmp_msg_{slot}" in ss:
+        st.info(f"🤔 {ss[f'cmp_msg_{slot}']}")
+    s: Strategy | None = ss.get(f"cmp_{slot}")
+    if s is not None:
+        with st.container(border=True):
+            st.markdown(f"**🧠 {s.name}**")
+            st.markdown("\n".join(f"- {line}" for line in rule_lines(s)))
+            if ticker and s.ticker != ticker:
+                st.caption(f"ℹ️ This mentions {s.ticker}, but both strategies run on **{ticker}** (sidebar) "
+                           "so the comparison is fair.")
+
+
+def render_compare() -> None:
+    st.markdown("Put two strategies **head to head** on the same ticker, dates and costs. Describe each one, "
+                "or copy the strategy from the Backtest tab.")
+    cols = st.columns(2)
+    for slot, col in zip("ab", cols):
+        with col:
+            render_compare_slot(slot)
+
+    a, b = ss.get("cmp_a"), ss.get("cmp_b")
+    if a is None or b is None:
+        st.info("Set up both strategies to compare them.")
+        return
+    st.caption(f"Both run on **{ticker or '—'}** from {start:%b %d, %Y} to {end:%b %d, %Y} with the sidebar's "
+               "capital and costs.")
+    params = (a.model_dump_json(), b.model_dump_json(), ticker, start, end,
+              float(capital), float(commission), float(slippage))
+    if st.button("▶ Compare", type="primary"):
         if not ticker:
             st.error("Please enter a ticker symbol in the sidebar.")
         elif start >= end:
             st.error("The start date must be before the end date.")
         else:
-            try:
-                with st.spinner(f"Downloading {ticker} prices and running the backtest..."):
-                    new_run = do_backtest(strategy, params)
-                new_run["critique_pending"] = True
-                ss["run"] = new_run
-            except (DataError, ValueError) as exc:
-                ss.pop("run", None)
-                st.error(f"⚠️ {exc}")
+            with st.spinner(f"Running both strategies on {ticker}..."):
+                ss["cmp_run"] = {"params": params,
+                                 "cmp": run_compare(a, b, ticker, start, end, load_prices,
+                                                    capital, commission, slippage)}
+    if "cmp_run" in ss:
+        render_compare_results(ss["cmp_run"], params, a, b)
 
-    if "run" in ss:
-        render_results(ss["run"], params)
-    render_chat(strategy)
+
+def render_compare_results(cmp_run: dict, params: tuple, a: Strategy, b: Strategy) -> None:
+    if cmp_run["params"] != params:
+        st.warning("A strategy or setting changed since this comparison. Click **Compare** to update.")
+    cmp: Comparison = cmp_run["cmp"]
+    for name, r in (("A", cmp.a), ("B", cmp.b)):
+        if not r.ok:
+            st.error(f"⚠️ Strategy {name}: {r.error}")
+    if not cmp.ok:
+        return
+
+    st.subheader(f"Results on {cmp.ticker}")
+    st.info(f"📋 {compare_verdict(cmp)}")
+    winners = cmp.winners()
+    table = metrics_table({"Strategy A": cmp.a.metrics, "Strategy B": cmp.b.metrics,
+                           f"Buy & hold {cmp.ticker}": cmp.a.bh_metrics})
+    table["Better"] = [{"A": "🅰️ A", "B": "🅱️ B", "tie": "Tie"}.get(winners.get(key, "—"), "—")
+                       for _, key, _ in METRIC_ROWS]
+    st.dataframe(table, width="stretch")
+    st.caption("“Better” means higher for returns, Sharpe and win rate; a smaller fall for drawdown; "
+               "lower for volatility. Trade count and time invested aren't better or worse by themselves.")
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=cmp.a.result.equity.index, y=cmp.a.result.equity, name="Strategy A",
+                             line=dict(color=COLORS["strategy"], width=2.3)))
+    fig.add_trace(go.Scatter(x=cmp.b.result.equity.index, y=cmp.b.result.equity, name="Strategy B",
+                             line=dict(color="#8E44AD", width=2.3)))
+    fig.add_trace(go.Scatter(x=cmp.a.bh.index, y=cmp.a.bh, name=f"Buy & hold {cmp.ticker}",
+                             line=dict(color=COLORS["bh"], width=1.4, dash="dot")))
+    fig.update_layout(title="Growth of your portfolio: A vs B", yaxis_title="Portfolio value ($)",
+                      yaxis_tickprefix="$", hovermode="x unified", legend=dict(orientation="h", y=1.08),
+                      height=420, margin=dict(t=70, b=30))
+    st.plotly_chart(fig)
+
+    with st.expander("What's different between the rules"):
+        la, lb = rule_lines(a), rule_lines(b)
+        only_a = [line for line in la if line not in lb]
+        only_b = [line for line in lb if line not in la]
+        st.markdown("**Only in A:**\n" + ("\n".join(f"- {line}" for line in only_a) or "- (nothing)"))
+        st.markdown("**Only in B:**\n" + ("\n".join(f"- {line}" for line in only_b) or "- (nothing)"))
+
+
+# ---------------------------------------------------------------------------
+# Page flow
+# ---------------------------------------------------------------------------
+
+tab_bt, tab_multi, tab_cmp = st.tabs(["📈 Backtest", "🌍 Multi-ticker", "⚖️ Compare"])
+
+with tab_bt:
+    if "strategy" not in ss:
+        st.info("👆 Describe a strategy (or click an example), then click **Interpret**. Nothing runs until "
+                "you've checked the AI's interpretation.")
+    else:
+        strategy = ss["strategy"].model_copy(update={"ticker": ticker or ss["strategy"].ticker,
+                                                     "start_date": start, "end_date": end})
+        run_clicked = render_preview(strategy)
+        params = (strategy.model_dump_json(), float(capital), float(commission), float(slippage))
+
+        if run_clicked or ss.pop("auto_run", False):
+            if not ticker:
+                st.error("Please enter a ticker symbol in the sidebar.")
+            elif start >= end:
+                st.error("The start date must be before the end date.")
+            else:
+                try:
+                    with st.spinner(f"Downloading {ticker} prices and running the backtest..."):
+                        new_run = do_backtest(strategy, params)
+                    new_run["critique_pending"] = True
+                    ss["run"] = new_run
+                except (DataError, ValueError) as exc:
+                    ss.pop("run", None)
+                    st.error(f"⚠️ {exc}")
+
+        if "run" in ss:
+            render_results(ss["run"], params)
+        render_chat(strategy)
+
+with tab_multi:
+    if "strategy" not in ss:
+        st.info("👆 First describe a strategy and click **Interpret**. Then you can test it on many tickers here.")
+    else:
+        render_multi(ss["strategy"])
+
+with tab_cmp:
+    render_compare()
 
 st.caption(
     "How it works: signals use each day's closing price, and trades happen at the **next day's open** "

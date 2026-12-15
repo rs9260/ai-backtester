@@ -281,3 +281,32 @@ You never write code. You only return JSON matching the schema.
 - **Problem:** every request failed with error 400. A small probe showed Flash Lite rejects `thinking_budget=0`; it accepts thinking *levels*. **Fix:** use `thinking_level="MINIMAL"` for translating/chat and `"LOW"` for the critic.
 - **Quality re-check (live):** golden cross, Apple RSI "last 10 years", MACD + 200-EMA, Bollinger, and "short TSLA" (politely declined) all came back right on the first try in 1–5 s. The critic gave an honest "mixed" verdict with rounded numbers in ~11 s; its suggestions backtested fine. Chat: "change the stop-loss to 5%" worked; "why did it underperform?" got a sensible answer.
 - **Note:** firing ~11 calls inside one minute hit the 15-per-minute limit; the app showed the "busy, try again in a minute" message as designed.
+
+## Phase 4: Multi-ticker test + two-strategy compare
+
+### Key prompts (summarized)
+- "Start Phase 4." The AI planned it from the brief: three tabs **Backtest | Multi-ticker | Compare**. The multi-ticker test uses SPY, QQQ, AAPL, MSFT, NVDA, JPM, XOM and KO by default, compares each ticker with buy-and-hold of that same ticker, and counts how many it beats.
+
+### What was built
+- **`comparison.py`**: new module, pure Python with no Streamlit or AI.
+  - `parse_tickers` cleans the user's list (removes duplicates, skips junk, max 15).
+  - `run_on_ticker` / `run_multi` run the same rules on each ticker with the sidebar's dates and costs. One bad ticker is skipped with a note instead of stopping the whole run.
+  - `multi_summary` and `multi_verdict` give the counts (higher return, better Sharpe, smaller drawdown, made money) and a plain-English takeaway. These are **computed, not AI-written**.
+  - `run_compare` runs strategy A and B on the **same ticker, dates and costs** so the comparison is fair. `better()` knows the direction of each metric: lower volatility is better, and a drawdown closer to 0 is better. `compare_verdict` writes the summary from the numbers.
+- **Multi-ticker tab**: an editable ticker list with a Reset button, a progress bar, the headline "Beat buy-and-hold on X of N tickers", 4 count cards, a CAGR bar chart and a full per-ticker table.
+- **Compare tab**: two slots. Each slot can interpret its own English description (1 AI call) or copy the Backtest-tab strategy. Results show a side-by-side table with a "Better" column, an equity chart for A, B and buy-and-hold, and a "What's different between the rules" list.
+- **The AI is not used for the multi-ticker test or the comparison itself.** It's all the Python engine, so these tabs cost no quota.
+
+### No new system prompts
+The Compare tab reuses `INTERPRET_SYSTEM_PROMPT` from Phase 2 unchanged.
+
+### Problems and fixes
+- **"Median difference −597 percentage points of total return" was technically right but meaningless**, because returns since 2010 run into the thousands of percent (NVDA +36,452%). The fix was to use the **CAGR** (yearly growth rate) gap instead: "On a typical ticker the strategy grew 6.5 percentage points per year slower than buy-and-hold." The bar chart also uses CAGR for the same reason.
+- **A test bug, not an app bug:** the Compare-tab test clicked "Use Backtest-tab strategy" before any strategy existed (the button is correctly disabled then). The test was fixed to interpret a strategy first.
+
+### Real results (live data)
+- Golden cross (50/200 SMA, 8% stop), 2010 to today: it **beat buy-and-hold on only 1 of 8 tickers (NVDA)**, but had a **smaller max drawdown on 7 of 8**. That's a clear picture of the trade-off: less risk, much less return.
+- Compare on QQQ, golden cross (A) vs RSI 30/70 (B): A earned 675% vs 394%, and the headline measures split 2–2 (A won on return and Sharpe, B on drawdown and volatility). Neither beat holding QQQ (1,474%).
+
+### Tests
+38 tests pass. The new ones are `tests/test_comparison.py` (6 tests on tiny hand-made series: rising, falling and flat prices, plus a fake bad ticker) and two click-through tests in `tests/test_app.py` for the new tabs, using fake data and fake AI.

@@ -104,3 +104,34 @@ def test_full_flow(app):
     assert at.session_state["run"]["strategy"].stop_loss_pct == 5.0  # earlier change kept
     assert calls["tweak"] == 1 and calls["critique"] == 3
     assert any("Added a 20% take-profit" in m["content"] for m in at.session_state["chat"])
+
+
+def test_multi_ticker_tab(app):
+    at, calls = app
+    at.text_area(key="strategy_text").set_value("fast/slow crossover").run()
+    button(at, "🔍 Interpret").click().run()
+    assert at.text_input(key="multi_tickers").value.startswith("SPY, QQQ, AAPL")
+    at.text_input(key="multi_tickers").set_value("SPY, QQQ, ???").run()
+    button(at, "▶ Run on all tickers").click().run()
+    assert not at.exception
+    runs = at.session_state["multi"]["runs"]
+    assert [r.ticker for r in runs] == ["SPY", "QQQ"]  # "???" skipped with a note
+    assert "Beat buy-and-hold on" in all_text(at)
+    assert any("doesn't look like a ticker" in c.value for c in at.caption)
+    assert calls["critique"] == 0  # the multi-ticker test uses no AI calls
+
+
+def test_compare_tab(app):
+    at, calls = app
+    at.text_area(key="strategy_text").set_value("fast/slow crossover").run()
+    button(at, "🔍 Interpret").click().run()  # the first Interpret button is the main one
+    at.text_area(key="cmp_text_a").set_value("fast/slow crossover").run()
+    at.button(key="cmp_interp_a").click().run()
+    assert at.session_state["cmp_a"].name == "Test SMA cross"
+    at.button(key="cmp_use_b").click().run()   # copy the Backtest-tab strategy into slot B
+    assert at.session_state["cmp_b"] == at.session_state["strategy"]
+    button(at, "▶ Compare").click().run()
+    assert not at.exception
+    cmp = at.session_state["cmp_run"]["cmp"]
+    assert cmp.ok and cmp.ticker == "TEST"
+    assert "earned more" in " ".join(i.value for i in at.info)
