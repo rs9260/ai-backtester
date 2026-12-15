@@ -61,3 +61,100 @@ Evidence of how generative AI (Claude Code) was used to build this project, for 
 - **Garbled emoji:** a quick text replacement run through Windows PowerShell 5.1 read `app.py` with the wrong encoding, and the emoji turned into "ðŸ“ˆ". The AI spotted it while testing in the browser, reversed the double-encoding, and switched to safer editing tools.
 - **Cut-off metric cards:** in a narrow window the long labels ("-798.5 pp vs buy & hold") were cut off. The AI shortened them and added a one-line legend above the cards.
 - **Testing done by the AI in the browser:** QQQ 2010–today (9 trades), a fake ticker `ZZZZQX` (friendly "no price data found" message), and SNOW, which only started trading in 2020 (the app explains that the test starts at the first available date, and the SPY benchmark lines up with it).
+
+---
+
+## Phase 2: English → rules + preview
+
+### Key prompts I gave the AI (summarized)
+- "Start Phase 2": add a text box and an **Interpret** button that sends my plain-English strategy to Gemini, get back JSON that passes validation, show a "Here's what I understood" preview with the assumptions and the raw JSON, and only offer **Run backtest** after the preview.
+
+### What the AI built
+- **`ai.py`**: every Gemini call lives here (model `gemini-3.5-flash`, set in one `MODEL` constant). It uses Gemini's JSON mode with `response_json_schema`, generated straight from the pydantic models, so the model is constrained to the exact schema. Every reply is then validated again by pydantic, because some rules (like "every rule must refer to an indicator that exists") can't be expressed in a JSON schema.
+- **One automatic retry:** if the reply fails validation (or isn't JSON at all), the exact validation error is sent back to Gemini along with its previous answer, and it gets one chance to fix it. A second failure shows a friendly message with a simpler example to try.
+- **`InterpretResult` envelope** in `schema.py`: Gemini answers either `understood=true` with a strategy, or `understood=false` with a short message asking for clarification. That way it can say "I can't build that" instead of inventing a strategy.
+- **Preview card in `app.py`**: a plain-English summary built from the JSON by our own code, not written by the AI, so it always matches what will run. It lists the AI's assumptions, has an expandable JSON view, and has the Run backtest button. The AI's ticker and dates are copied into the sidebar so there's one place to see and change them.
+- **Example buttons** fill the text box with sample strategies (no AI call until you click Interpret).
+- **Friendly errors:** rate limit ("The AI is busy right now… try again in a minute"), bad API key, model not found, Gemini outages and network problems. The API key is never printed or logged.
+- **Volume averages:** indicators can now use `source: "volume"`, so "volume above its 20-day average" can be expressed.
+- **`tests/test_ai.py`**: 6 tests with fake Gemini replies, so they're free and repeatable. They cover a valid first answer, the retry with the error fed back, two bad answers ending in a friendly error, non-JSON replies, "not a strategy" replies, and empty input. There are 23 tests in total now.
+
+### Testing the real model
+I had the AI run 6 descriptions through the real Gemini API. All 6 came back valid on the first attempt:
+| Input | Result |
+|---|---|
+| Golden cross on QQQ with 8% stop | Two SMAs, crosses_above / crosses_below, stop_loss_pct 8 |
+| "Buy Apple when RSI drops below 30… last 10 years" | AAPL, 14-day RSI, dates 2016-12-14 to 2026-12-14 |
+| MACD crosses its signal line on SPY | Correctly used **two** MACD indicators (macd line + signal line) |
+| Bollinger lower band entry, middle band exit, 5% take-profit | Price, lower band, middle band, take_profit_pct 5 |
+| "Short TSLA… sell after 10 days" | `understood=false`: explained that shorting and time-based exits aren't supported and suggested a long-only version |
+| "what's the weather like?" | `understood=false`: politely asked for a trading strategy |
+
+### System prompt: interpreter (current version, from `ai.py`)
+```text
+You translate a user's plain-English trading strategy into JSON for a backtesting engine.
+You never write code. You only fill in the JSON schema you are given.
+
+WHAT THE ENGINE CAN DO
+- One ticker, daily bars, long only (buy, then sell; no short selling).
+- Signals are checked on each day's close; trades happen at the next day's open.
+- Indicators (each gets a short unique id, like "sma50" or "rsi14", that rules refer to):
+  * SMA, EMA: need `period`. `source` can be close (default), open, high, low or volume.
+  * RSI: `period` (default 14). Values run 0-100.
+  * MACD: fast/slow/signal (defaults 12/26/9) and `output` = macd | signal | histogram.
+    One indicator is ONE line, so "MACD crosses above its signal line" needs TWO MACD
+    indicators (one with output macd, one with output signal).
+  * BOLLINGER: `period` (default 20), `std_dev` (default 2), `output` = upper | middle | lower.
+    One band per indicator.
+  * PRICE: the raw daily price (`source` close by default). Needed whenever a rule talks
+    about "the price" or "the close".
+  * VOLUME: daily volume.
+  * HIGHEST / LOWEST: the highest/lowest `source` value over the PREVIOUS `period` days
+    (today excluded). "New 52-week high" = PRICE close > HIGHEST(close, 252).
+- entry_rules (when to buy) and exit_rules (when to sell): a list of conditions joined by one
+  logic word, AND or OR. A condition is {left: indicator id, operator, right: indicator id OR
+  a plain number}. Operators: > < >= <= crosses_above crosses_below.
+- stop_loss_pct / take_profit_pct: percent from the entry price ("8% stop" -> 8). Use null if
+  the user didn't ask for one.
+- position_size_pct: percent of the portfolio per trade, default 100.
+
+HOW TO TRANSLATE
+- "Golden cross" = 50-day SMA crosses above the 200-day SMA; "death cross" = crosses below.
+- Use crosses_above / crosses_below for events ("crosses", "breaks above", "goes above").
+  Use > < >= <= for states ("is above", "while", "stays below").
+- Time: 1 week = 5 trading days, 1 month = 21, 1 year = 252.
+- If the user gives an entry but no exit, add a sensible opposite exit (e.g. the reverse cross,
+  or RSI back above 50) and say so in assumptions.
+- Ticker: use the one the user names, as an uppercase symbol. Map well-known names
+  ("Apple" -> AAPL, "the S&P 500" -> SPY, "the Nasdaq 100" -> QQQ, "Bitcoin" -> BTC-USD).
+  If none is named, use the default ticker given in the message.
+- Dates: use the dates the user gives, resolving relative phrases ("last 10 years") from
+  today's date. Otherwise use the default dates given in the message. Never after today.
+- name: a short descriptive title, at most 6 words.
+- assumptions: list EVERY choice the user did not state (defaults, ticker or date choices,
+  indicator settings, added exits, approximations), in plain English for a beginner.
+
+WHEN SOMETHING CAN'T BE EXPRESSED
+- Unsupported: short selling, options, leverage, intraday timing, fundamentals (P/E,
+  earnings), news/sentiment, several tickers at once, trailing stops, time-based exits
+  ("sell after 10 days"). If a reasonable approximation exists, use it and explain it in
+  assumptions; otherwise leave that part out and say so in assumptions.
+- If the text is not a trading strategy, or nothing meaningful can be built from it, set
+  understood=false and write a short friendly message saying what you need, with an example.
+  Never invent a strategy the user didn't describe.
+```
+
+### Retry prompt (sent only when validation fails)
+```text
+Your previous answer was rejected by the validator with this error:
+
+{error}
+
+Return a corrected JSON object that fixes the problem and follows the schema exactly.
+```
+
+### Problems and fixes
+- **Free-form AI output can't be trusted:** we use two layers of protection. Gemini's schema-constrained JSON mode is layer 1, and pydantic validation with one retry is layer 2. Cross-field rules (unknown indicator ids, start date after end date) only layer 2 can catch.
+- **Unsupported requests:** without the `understood=false` option, the model would have to make up *something* for requests like "short TSLA". The envelope lets it decline honestly.
+- **Dates in the future:** the AI's dates are clamped to 1990–today, and a note is added to the assumptions so the user knows.
+- **Sidebar vs. AI ticker:** Streamlit won't let you change a widget's value after it has been drawn. The fix stores the AI's ticker and dates as "pending", reruns the page, and fills the sidebar before it is drawn.

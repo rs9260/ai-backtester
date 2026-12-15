@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 IndicatorType = Literal[
     "SMA", "EMA", "RSI", "MACD", "BOLLINGER", "PRICE", "VOLUME", "HIGHEST", "LOWEST"
 ]
-PriceField = Literal["open", "high", "low", "close"]
+PriceField = Literal["open", "high", "low", "close", "volume"]
 Operator = Literal[">", "<", ">=", "<=", "crosses_above", "crosses_below"]
 OutputLine = Literal["macd", "signal", "histogram", "upper", "middle", "lower"]
 
@@ -36,7 +36,10 @@ class Indicator(BaseModel):
         )
     )
     period: Optional[int] = Field(None, ge=1, le=500, description="Lookback in trading days.")
-    source: PriceField = Field("close", description="Which daily price the indicator uses.")
+    source: PriceField = Field(
+        "close",
+        description="Which daily series the indicator uses. 'volume' allows e.g. a 20-day SMA of volume.",
+    )
     fast: Optional[int] = Field(None, ge=1, le=200, description="MACD fast EMA length.")
     slow: Optional[int] = Field(None, ge=2, le=400, description="MACD slow EMA length.")
     signal: Optional[int] = Field(None, ge=1, le=100, description="MACD signal-line length.")
@@ -127,6 +130,31 @@ class Strategy(BaseModel):
         return self
 
 
+class InterpretResult(BaseModel):
+    """What Gemini returns when translating English into a strategy.
+
+    Either `understood` is true and `strategy` is filled in, or `understood` is
+    false and `message` asks the user to clarify (e.g. not a trading strategy, or
+    something this app can't express at all).
+    """
+
+    understood: bool = Field(description="True if the text could be turned into a strategy.")
+    message: str = Field(
+        "",
+        description="If understood is false: a short, friendly explanation or question for the user. "
+        "If true: leave empty.",
+    )
+    strategy: Optional[Strategy] = Field(None, description="The strategy. Required when understood is true.")
+
+    @model_validator(mode="after")
+    def _strategy_when_understood(self) -> "InterpretResult":
+        if self.understood and self.strategy is None:
+            raise ValueError("understood is true, so `strategy` must be provided.")
+        if not self.understood and not self.message.strip():
+            raise ValueError("understood is false, so `message` must explain why.")
+        return self
+
+
 # ---------------------------------------------------------------------------
 # Plain-English description, built deterministically from the JSON (no AI),
 # so what the user reads is exactly what the engine will execute.
@@ -158,7 +186,7 @@ def describe_indicator(ind: Indicator) -> str:
         band = {"upper": "upper", "middle": "middle", "lower": "lower"}[ind.output]
         return f"{band} Bollinger Band ({ind.period}-day, {ind.std_dev:g} std dev)"
     if t == "PRICE":
-        return f"daily {src} price"
+        return "daily volume" if src == "volume" else f"daily {src} price"
     if t == "VOLUME":
         return "daily volume"
     if t == "HIGHEST":

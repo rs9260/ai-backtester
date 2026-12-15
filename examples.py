@@ -3,6 +3,16 @@
 Phase 1 uses only the SMA crossover; Phase 5 grows this into a full preset library.
 """
 
+# Example descriptions users can click to fill the text box (no AI call until "Interpret").
+EXAMPLE_PROMPTS = {
+    "Golden cross": "Buy QQQ when the 50-day SMA crosses above the 200-day SMA, "
+                    "sell when it crosses below, 8% stop-loss",
+    "RSI dip-buying": "Buy Apple when the 14-day RSI drops below 30 and sell when it rises above 70, "
+                      "over the last 10 years",
+    "MACD momentum": "Buy SPY when the MACD line crosses above its signal line, "
+                     "sell when it crosses back below",
+}
+
 SMA_CROSSOVER = {
     "name": "SMA 50/200 crossover (golden cross)",
     "ticker": "QQQ",

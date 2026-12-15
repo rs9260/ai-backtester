@@ -19,7 +19,7 @@ import pandas as pd
 from schema import Condition, Indicator, RuleGroup, Strategy
 
 TRADING_DAYS_PER_YEAR = 252
-SOURCE_COLUMNS = {"open": "Open", "high": "High", "low": "Low", "close": "Close"}
+SOURCE_COLUMNS = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
 # Indicators drawn on the price chart (same scale as price). RSI/MACD/VOLUME are not.
 PRICE_SCALE_TYPES = {"SMA", "EMA", "BOLLINGER", "HIGHEST", "LOWEST", "PRICE"}
 

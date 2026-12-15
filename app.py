@@ -1,7 +1,7 @@
 """AI Strategy Backtester: Streamlit UI.
 
-Phase 1: a built-in strategy (SMA 50/200 crossover) runs through the engine,
-with benchmarks, charts and a trades table. No AI yet.
+Flow: describe a strategy in English -> Gemini turns it into validated JSON ->
+"Here's what I understood" preview -> Run backtest -> results vs benchmarks.
 """
 
 from __future__ import annotations
@@ -13,15 +13,16 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from ai import AIError, interpret_strategy
 from data import DataError, load_prices
 from engine import PRICE_SCALE_TYPES, buy_and_hold, compute_metrics, run_backtest, warmup_calendar_days
-from examples import SMA_CROSSOVER
+from examples import EXAMPLE_PROMPTS
 from schema import Strategy, describe_indicator, describe_strategy
 
 st.set_page_config(page_title="AI Strategy Backtester", page_icon="📈", layout="wide")
 
-BASE_STRATEGY = Strategy.model_validate(SMA_CROSSOVER)
 COLORS = {"strategy": "#2E86DE", "bh": "#F39C12", "spy": "#8E8E93", "buy": "#27AE60", "sell": "#E74C3C"}
+today = dt.date.today()
 
 
 # ---------------------------------------------------------------------------
@@ -50,47 +51,127 @@ def pp_delta(a, b) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------------------
+
+ss = st.session_state
+ss.setdefault("ticker", "QQQ")
+ss.setdefault("start", dt.date(2010, 1, 1))
+ss.setdefault("end", today)
+ss.setdefault("strategy_text", "")
+
+# After an interpretation, copy the AI's ticker/dates into the sidebar widgets.
+# This must happen before the widgets are drawn, hence the "pending" handoff + rerun.
+if "pending_sidebar" in ss:
+    ss["ticker"], ss["start"], ss["end"] = ss.pop("pending_sidebar")
+
+
+def use_example(text: str) -> None:
+    ss["strategy_text"] = text
+
+
+# ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 
-today = dt.date.today()
 with st.sidebar:
     st.header("⚙️ Settings")
-    ticker = st.text_input("Ticker", value="QQQ", help="Any Yahoo Finance symbol, e.g. AAPL, SPY, QQQ.").strip().upper()
-    start = st.date_input("Start date", value=dt.date(2010, 1, 1), min_value=dt.date(1990, 1, 1), max_value=today)
-    end = st.date_input("End date", value=today, min_value=dt.date(1990, 1, 2), max_value=today)
+    st.caption("Ticker and dates are filled in from your description. You can still change them here.")
+    ticker = st.text_input("Ticker", key="ticker", help="Any Yahoo Finance symbol, e.g. AAPL, SPY, QQQ.").strip().upper()
+    start = st.date_input("Start date", key="start", min_value=dt.date(1990, 1, 1), max_value=today)
+    end = st.date_input("End date", key="end", min_value=dt.date(1990, 1, 2), max_value=today)
     capital = st.number_input("Starting capital ($)", min_value=1_000, max_value=10_000_000, value=10_000, step=1_000)
     commission = st.number_input("Commission per trade ($)", min_value=0.0, max_value=100.0, value=0.0, step=0.5)
     slippage = st.number_input(
         "Slippage per trade (%)", min_value=0.0, max_value=2.0, value=0.05, step=0.01, format="%.2f",
         help="How much worse than the quoted price each buy/sell fills. 0.05% is typical for liquid ETFs.",
     )
-    run_clicked = st.button("▶ Run backtest", type="primary", width="stretch")
+    st.divider()
     st.caption("Educational only, not investment advice.")
-
-params = (ticker, start, end, float(capital), float(commission), float(slippage))
 
 
 # ---------------------------------------------------------------------------
-# Header
+# Step 1: describe the strategy
 # ---------------------------------------------------------------------------
 
 st.title("📈 AI Strategy Backtester")
 st.markdown(
-    "Test a trading strategy on historical daily prices and compare it with simply buying and holding. "
-    "**Phase 1 preview:** the strategy below is built in. Typing your own strategy in plain English comes next."
+    "**1.** Describe a trading strategy in plain English  →  **2.** check what the AI understood  →  "
+    "**3.** run the backtest and compare it with simply buying and holding."
 )
 
-strategy = BASE_STRATEGY.model_copy(update={"ticker": ticker or "QQQ", "start_date": start, "end_date": end})
-with st.container(border=True):
-    st.subheader(f"Strategy: {strategy.name}")
-    st.markdown("\n".join(f"- {line}" for line in describe_strategy(strategy)))
-    with st.expander("Show the strategy as JSON (what the engine executes)"):
-        st.json(strategy.model_dump(mode="json"))
+st.text_area(
+    "Describe your strategy",
+    key="strategy_text",
+    height=110,
+    max_chars=1500,
+    placeholder="e.g. Buy QQQ when the 50-day SMA crosses above the 200-day SMA, "
+                "sell when it crosses below, 8% stop-loss",
+)
+cols = st.columns([1.2] + [1] * len(EXAMPLE_PROMPTS) + [2])
+interpret_clicked = cols[0].button("🔍 Interpret", type="primary", width="stretch")
+for col, (label, text) in zip(cols[1:], EXAMPLE_PROMPTS.items()):
+    col.button(f"Try: {label}", on_click=use_example, args=(text,), width="stretch")
+
+if interpret_clicked:
+    text = ss["strategy_text"].strip()
+    if not text:
+        st.warning("Type a strategy first, or click one of the examples.")
+    else:
+        with st.spinner("Asking Gemini to translate your strategy into rules..."):
+            try:
+                out = interpret_strategy(text, ticker or "QQQ", start, end, today)
+            except AIError as exc:
+                st.error(f"⚠️ {exc}")
+            else:
+                ss.pop("run", None)
+                ss["interpreted_text"] = text
+                if out.result.understood:
+                    s = out.result.strategy
+                    ss["strategy"] = s
+                    ss["interp_attempts"] = out.attempts
+                    ss["raw_json"] = out.raw_json
+                    ss.pop("ai_message", None)
+                    ss["pending_sidebar"] = (s.ticker, s.start_date, s.end_date)
+                    st.rerun()
+                else:
+                    ss.pop("strategy", None)
+                    ss["ai_message"] = out.result.message
+
+if "ai_message" in ss:
+    st.info(f"🤔 {ss['ai_message']}")
 
 
 # ---------------------------------------------------------------------------
-# Run
+# Step 2: "Here's what I understood" preview + Run button
+# ---------------------------------------------------------------------------
+
+if "strategy" not in ss:
+    st.info("👆 Describe a strategy (or click an example), then click **Interpret**. Nothing runs until you've "
+            "checked the AI's interpretation.")
+    st.stop()
+
+strategy = ss["strategy"].model_copy(update={"ticker": ticker or ss["strategy"].ticker,
+                                             "start_date": start, "end_date": end})
+with st.container(border=True):
+    st.subheader(f"🧠 Here's what I understood: {strategy.name}")
+    st.markdown("\n".join(f"- {line}" for line in describe_strategy(strategy)))
+    if strategy.assumptions:
+        st.markdown("**Assumptions the AI made** (things you didn't spell out):")
+        st.markdown("\n".join(f"- {a}" for a in strategy.assumptions))
+    if ss.get("interp_attempts", 1) > 1:
+        st.caption("ℹ️ The AI's first answer didn't pass validation, so it was automatically asked to fix it.")
+    if ss.get("interpreted_text") != ss["strategy_text"].strip():
+        st.caption("✏️ You've edited the description since this was interpreted. Click **Interpret** to update.")
+    with st.expander("Show the strategy as JSON (exactly what the engine will execute)"):
+        st.json(strategy.model_dump(mode="json"))
+    run_clicked = st.button("▶ Run backtest", type="primary")
+
+params = (strategy.model_dump_json(), float(capital), float(commission), float(slippage))
+
+
+# ---------------------------------------------------------------------------
+# Step 3: run
 # ---------------------------------------------------------------------------
 
 if run_clicked:
@@ -120,24 +201,20 @@ if run_clicked:
                 except DataError:
                     spy = None
                     notes.append("Couldn't load SPY for the S&P 500 benchmark this time.")
-                st.session_state["run"] = {
+                ss["run"] = {
                     "params": params, "strategy": strategy, "result": result,
                     "bh": bh, "spy": spy, "notes": notes,
                 }
-            except DataError as exc:
-                st.session_state.pop("run", None)
-                st.error(f"⚠️ {exc}")
-            except ValueError as exc:
-                st.session_state.pop("run", None)
+            except (DataError, ValueError) as exc:
+                ss.pop("run", None)
                 st.error(f"⚠️ {exc}")
 
-run = st.session_state.get("run")
+run = ss.get("run")
 if run is None:
-    st.info("👈 Choose a ticker and dates in the sidebar, then click **Run backtest**.")
     st.stop()
 
 if run["params"] != params:
-    st.warning("Settings changed since this run. Click **Run backtest** to update the results.")
+    st.warning("The strategy or settings changed since this run. Click **Run backtest** to update the results.")
 
 result = run["result"]
 strategy_ran: Strategy = run["strategy"]
@@ -146,7 +223,6 @@ spy: pd.Series | None = run["spy"]
 cap = result.initial_capital
 for note in run["notes"]:
     st.info(note)
-
 
 # ---------------------------------------------------------------------------
 # Metric cards
