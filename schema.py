@@ -155,6 +155,40 @@ class InterpretResult(BaseModel):
         return self
 
 
+class TweakResult(BaseModel):
+    """Gemini's answer to a chat message asking to change the current strategy."""
+
+    understood: bool = Field(description="True if the message asked for a change the engine can make.")
+    message: str = Field(
+        min_length=1,
+        description="One short, friendly sentence: confirm the change, or explain why it can't be done / "
+        "answer the question.",
+    )
+    strategy: Optional[Strategy] = Field(None, description="The COMPLETE updated strategy when understood is true.")
+
+    @model_validator(mode="after")
+    def _strategy_when_understood(self) -> "TweakResult":
+        if self.understood and self.strategy is None:
+            raise ValueError("understood is true, so `strategy` must be provided.")
+        return self
+
+
+class Suggestion(BaseModel):
+    title: str = Field(min_length=1, max_length=80, description="Short title, at most 8 words.")
+    rationale: str = Field(min_length=1, description="1-2 sentences tying the idea to the results.")
+    strategy: Strategy = Field(description="The COMPLETE modified strategy.")
+
+
+class Critique(BaseModel):
+    """The AI critic's review of a backtest, plus suggested modifications."""
+
+    rating: Literal["promising", "mixed", "weak"]
+    verdict: str = Field(min_length=1, description="2-4 honest, plain-English sentences.")
+    issues: list[str] = Field(default_factory=list, max_length=4,
+                              description="Extra observations not already covered by the automatic flags.")
+    suggestions: list[Suggestion] = Field(min_length=1, max_length=3)
+
+
 # ---------------------------------------------------------------------------
 # Plain-English description, built deterministically from the JSON (no AI),
 # so what the user reads is exactly what the engine will execute.

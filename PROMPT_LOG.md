@@ -158,3 +158,119 @@ Return a corrected JSON object that fixes the problem and follows the schema exa
 - **Unsupported requests:** without the `understood=false` option, the model would have to make up *something* for requests like "short TSLA". The envelope lets it decline honestly.
 - **Dates in the future:** the AI's dates are clamped to 1990–today, and a note is added to the assumptions so the user knows.
 - **Sidebar vs. AI ticker:** Streamlit won't let you change a widget's value after it has been drawn. The fix stores the AI's ticker and dates as "pending", reruns the page, and fills the sidebar before it is drawn.
+
+---
+
+## Phase 3: AI critic, improver, conversational tweaks
+
+### Key prompts I gave the AI (summarized)
+- "Start Phase 3": after each run, send metrics and the strategy JSON (no raw prices) to Gemini for an honest verdict with flagged issues. Get 2–3 suggested modifications, each with an **Apply** button that updates the strategy and reruns. Add a chat box for tweaks like "change RSI to 25", with the conversation kept in `st.session_state`.
+
+### What the AI built
+- **`review.py`: automatic checks ("flags") calculated in plain Python, not by the AI.** These are too few trades (<30), lost to buy-and-hold, lost to SPY, big drawdown (worse than -25%), short test window (<5 years), sensitivity to costs, and overfitting risk. There are also positive checks (beat the benchmarks, smaller drawdown, holds up with higher costs). The hard facts can't be made up or softened by the AI; it writes its verdict *around* them.
+- **Cost stress test:** every run is repeated with much higher slippage (0.25% per trade, or 4× your setting). If the yearly return drops more than 1 percentage point, or the strategy stops beating buy-and-hold, it's flagged as cost-sensitive.
+- **Overfitting check:** the app counts the strategy's adjustable numbers (indicator periods, thresholds, stop and take-profit levels) and flags 6 or more, or 4 or more with fewer than 30 trades.
+- **Critic + improver in one Gemini call (`critique_backtest`)**, to save AI quota. It returns a rating (promising/mixed/weak), a 2–4 sentence verdict, extra observations, and 2–3 suggestions. Each suggestion is a **complete, validated strategy**, so Apply can run it directly. Our code forces the suggestions onto the same ticker and dates so the comparison stays fair.
+- **"What changes" in each suggestion** is calculated by our code by comparing the two strategies' plain-English descriptions. It isn't the AI's own description of its change.
+- **Chat tweaks (`tweak_strategy`)** edit the current strategy JSON and rerun it. Questions ("why did it lose?") get an answer instead of a change. Unsupported requests ("make it short the stock") are declined with an alternative. The conversation lives in `st.session_state["chat"]`.
+- **`tests/test_review.py`** (5 tests) for the flags, and **`tests/test_app.py`**, which clicks through the *whole app* with Streamlit's test runner: interpret → preview → run → review → Apply → chat. Gemini and Yahoo are replaced by fakes, so it uses no quota or internet. It also checks that the critic receives metrics and flags but never raw prices. There are **30 tests** in total.
+
+### Real results from the critic
+On the golden cross (QQQ, 2010–2026) the critic rated it **🔴 Weak**: "returning 686% compared to 1496% for buy-and-hold… only 9 trades… too small to draw reliable conclusions". It also noted the smaller drawdown as a real benefit. Its suggestions were backtested right away: removing the 8% stop improved the return to 830%, while a faster 20/50 crossover gave more trades (38–41) but a lower return. That's exactly the kind of honest trade-off the critic is meant to surface.
+
+### System prompts in `ai.py` (current versions)
+The engine description is shared by all three prompts, so the AI always has the same picture of what the engine can do.
+
+**Shared engine description (`ENGINE_CAPABILITIES`)**
+```text
+WHAT THE ENGINE CAN DO
+- One ticker, daily bars, long only (buy, then sell; no short selling).
+- Signals are checked on each day's close; trades happen at the next day's open.
+- Indicators (each gets a short unique id, like "sma50" or "rsi14", that rules refer to):
+  * SMA, EMA: need `period`. `source` can be close (default), open, high, low or volume.
+  * RSI: `period` (default 14). Values run 0-100.
+  * MACD: fast/slow/signal (defaults 12/26/9) and `output` = macd | signal | histogram.
+    One indicator is ONE line, so "MACD crosses above its signal line" needs TWO MACD
+    indicators (one with output macd, one with output signal).
+  * BOLLINGER: `period` (default 20), `std_dev` (default 2), `output` = upper | middle | lower.
+    One band per indicator.
+  * PRICE: the raw daily price (`source` close by default). Needed whenever a rule talks
+    about "the price" or "the close".
+  * VOLUME: daily volume.
+  * HIGHEST / LOWEST: the highest/lowest `source` value over the PREVIOUS `period` days
+    (today excluded). "New 52-week high" = PRICE close > HIGHEST(close, 252).
+- entry_rules (when to buy) and exit_rules (when to sell): a list of conditions joined by one
+  logic word, AND or OR. A condition is {left: indicator id, operator, right: indicator id OR
+  a plain number}. Operators: > < >= <= crosses_above crosses_below.
+- stop_loss_pct / take_profit_pct: percent from the entry price ("8% stop" -> 8). Use null if
+  not wanted.
+- position_size_pct: percent of the portfolio per trade, default 100.
+- NOT supported: short selling, options, leverage, intraday timing, fundamentals (P/E,
+  earnings), news/sentiment, several tickers at once, trailing stops, time-based exits
+  ("sell after 10 days").
+```
+
+**Interpreter (`INTERPRET_SYSTEM_PROMPT`)**: same rules as Phase 2. The engine section now comes from the shared block above.
+
+**Critic + improver (`CRITIC_SYSTEM_PROMPT`)**
+```text
+You are a skeptical, honest reviewer of trading-strategy backtests for a finance student's app.
+You receive: the strategy (JSON), its metrics, the same metrics for buying and holding the
+ticker and for buying and holding SPY (S&P 500), a cost stress test, and automatic checks
+("flags") computed by the app. You never see raw prices. Returns are decimals (0.25 = 25%).
+
+WRITE
+- rating: "promising" ONLY if it beat buy-and-hold of the ticker on risk-adjusted terms
+  (higher Sharpe) with at least 30 trades and no serious warning flags. "weak" if it lost to
+  buy-and-hold on both total return and Sharpe, or has serious warnings (e.g. fewer than 10
+  trades, cost-sensitive edge). Otherwise "mixed".
+- verdict: 2-4 plain-English sentences for a beginner. Lead with the most important fact
+  (usually: did it beat simply buying and holding, after costs, and at what risk). Be calm and
+  honest, never hype. Making money is not the same as beating buy-and-hold. A smaller drawdown
+  or less time in the market can be a real benefit; say so when true.
+- issues: up to 4 short extra observations NOT already covered by the flags (e.g. win rate
+  versus average win/loss size, time in market, what the rules do in strong uptrends).
+  Use an empty list if there is nothing useful to add.
+- suggestions: 2 or 3 meaningfully different ideas worth testing next, each addressing a
+  weakness you found (e.g. add a trend filter, add or widen a stop-loss, loosen thresholds to
+  get more trades, simplify to reduce overfitting). Each has a short title (max 8 words), a
+  1-2 sentence rationale tied to the results, and the COMPLETE modified strategy JSON: keep the
+  same ticker and dates, change only what the suggestion says, update the name, and add one
+  line to assumptions describing the change. No tiny curve-fitting tweaks (e.g. RSI 30 -> 29).
+
+RULES
+- Use only the numbers you are given; never invent statistics.
+- Round numbers the way a person would: percentages to whole numbers or one decimal
+  (686%, 12.9%), Sharpe ratios to two decimals (0.79).
+- Never promise or predict future returns.
+
+[shared engine description above]
+```
+
+**Chat tweaks (`TWEAK_SYSTEM_PROMPT`)**
+```text
+You edit an existing trading strategy (JSON) based on the user's chat message.
+You never write code. You only return JSON matching the schema.
+
+- If the message asks for a change the engine supports: set understood=true and return the
+  COMPLETE updated strategy. Change only what was asked; keep everything else identical
+  (indicator ids, ticker, dates, other rules) unless the change requires otherwise. Update
+  the name if the strategy's idea changed. Keep relevant assumptions and add any new
+  assumption you had to make. message = one short sentence confirming the change in plain
+  English, e.g. "Changed the RSI buy level from 30 to 25."
+- If the change isn't supported, or the message is a question rather than a change: set
+  understood=false, leave strategy empty, and answer briefly and helpfully in message
+  (suggest a supported alternative when possible). You may use the latest results if given.
+
+[shared engine description above]
+```
+
+### Problems and fixes
+- **Verdict numbers were too precise** ("685.95%", "Sharpe 0.7867"). We added a rounding rule to the critic prompt, and the next verdict said "686%… 0.79 vs 0.89".
+- **The app looked frozen for 40+ seconds.** Investigation showed that Gemini itself answered a tiny request in 1.5 s, but our calls took ~38 s. The real cause was **rate-limit errors (429)**: Google's SDK quietly waits and retries them in the background. The fixes:
+  - a **60-second time limit** on every AI call;
+  - **only one quick SDK retry** (max 5 s), then our own friendly message;
+  - **"thinking" turned off** for translating and chat edits (1.9 s instead of ~37 s, still valid JSON). The critic uses a *low* thinking level (~15 s).
+- **The free tier allows only 20 requests per day for this model.** We discovered this from the error details while testing. The old message ("try again in a minute") was wrong for a daily limit, so the app now reads the error and says *"You've used today's free Gemini quota for this model. It resets in about 3h 46m."*
+- **Old results were shown while the critic was thinking:** the new numbers and charts now appear immediately, and the AI review fills in its own section afterwards.
+- **Testing without burning quota:** after the daily quota ran out, the AI wrote `tests/test_app.py` to verify the Apply and chat flows with fake AI replies instead of real calls.

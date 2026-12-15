@@ -26,7 +26,7 @@ TODAY = dt.date(2026, 12, 14)
 
 
 def fake_generate(replies, calls):
-    def _fake(contents, system_prompt, schema, temperature=0.1):
+    def _fake(contents, system_prompt, schema, *args, **kwargs):
         calls.append(contents)
         return json.dumps(replies[len(calls) - 1])
     return _fake
@@ -62,7 +62,7 @@ def test_two_invalid_answers_give_friendly_error(monkeypatch):
 def test_not_json_counts_as_invalid(monkeypatch):
     calls = []
 
-    def _fake(contents, system_prompt, schema, temperature=0.1):
+    def _fake(contents, system_prompt, schema, *args, **kwargs):
         calls.append(contents)
         return "Sure! Here is your strategy..." if len(calls) == 1 else json.dumps(GOOD)
 
@@ -74,6 +74,14 @@ def test_not_json_counts_as_invalid(monkeypatch):
 def test_not_a_strategy(monkeypatch):
     out, _ = interpret(monkeypatch, [{"understood": False, "message": "Please describe buy and sell rules."}])
     assert not out.result.understood and out.result.strategy is None
+
+
+def test_rate_limit_messages():
+    daily = ("429 RESOURCE_EXHAUSTED. Generate content requests per day limit exceeded on Free Tier. "
+             "Please retry in 3h47m52.46s.")
+    assert "today's free Gemini quota" in ai._rate_limit_message(daily)
+    assert "3h 47m" in ai._rate_limit_message(daily)
+    assert "try again in a minute" in ai._rate_limit_message("429 too many requests per minute")
 
 
 def test_empty_text_is_rejected_without_calling_ai(monkeypatch):
