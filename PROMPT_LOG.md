@@ -367,3 +367,25 @@ and named the overtrading and the cost sensitivity.
 - Smoke test on the live site: the SMA crossover preset gave the same numbers as locally (+629.8%), the AI
   review worked (so the key in Secrets is correct), and the Multi-ticker test downloaded all 8 tickers from the
   cloud server.
+
+
+## Phase 6: Video prep
+
+### Key prompts (summarized)
+- "Start Phase 6." The AI wrote a demo script of 10 minutes or less in the order the brief asks for (intro → live demo → how GenAI was
+  used, with prompts and architecture → challenges → reflection), pulling the challenges from this log.
+
+### What was made
+- **`VIDEO_SCRIPT.md`**: a timed script (about 9½ minutes) with what to show and what to say for each part, a
+  pre-recording checklist (wake the app, fresh session, tabs to open, zoom), and a backup plan (rate limits,
+  AI wording that differs, running long). Personal parts are marked ✏️.
+- **The demo sentence was tested with real Gemini calls before it went in the script:** "Buy Microsoft when the
+  14-day RSI drops below 35 while the price is above its 200-day moving average…". Gemini mapped "Microsoft" to MSFT
+  by itself and listed that as an assumption. The backtest gave +37% vs +1,911% for buy-and-hold, and the critic
+  rated it 🔴 Weak. Its suggestion ("loosen the RSI entry") improved it to +179% with 40 trades, still far behind
+  holding. That makes it a good on-camera moment about not over-tweaking.
+- The chat guardrail used in the demo ("make it short the stock instead") was also checked live. It's declined
+  with "Short selling is not supported by this engine".
+
+### No new system prompts
+The Phase 2 and 3 prompts are unchanged.
